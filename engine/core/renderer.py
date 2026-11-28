@@ -61,6 +61,29 @@ def get_fastest_encoder() -> tuple[str, str]:
     return "libx264", "ultrafast"
 
 
+def normalize_facecam_crop(
+    cam_x: float | None,
+    cam_y: float | None,
+    cam_w: float | None,
+    cam_h: float | None,
+) -> tuple[float, float, float, float]:
+    """
+    Menormalkan koordinat crop facecam (0.0 - 1.0) dengan fallback default
+    pojok kiri bawah dan memastikan area crop tidak melebihi dimensi frame.
+    """
+    x = 0.02 if cam_x is None else float(cam_x)
+    y = 0.56 if cam_y is None else float(cam_y)
+    w = 0.28 if cam_w is None else float(cam_w)
+    h = 0.42 if cam_h is None else float(cam_h)
+
+    w = max(0.08, min(1.0, w))
+    h = max(0.08, min(1.0, h))
+    x = max(0.0, min(1.0 - w, x))
+    y = max(0.0, min(1.0 - h, y))
+
+    return round(x, 4), round(y, 4), round(w, 4), round(h, 4)
+
+
 def render_clip_from_local(
     master_video_path: str,
     start_time: str,
@@ -74,6 +97,10 @@ def render_clip_from_local(
     pos_x: int | None = None,
     pos_y: int | None = None,
     font_scale: float = 1.0,
+    cam_x: float | None = None,
+    cam_y: float | None = None,
+    cam_w: float | None = None,
+    cam_h: float | None = None,
 ) -> tuple[str, str, list[dict]]:
     clean_title = re.sub(r"[^a-zA-Z0-9_]", "", title)
     ass_path = os.path.join(output_dir, f"temp_sub_{index}.ass")
@@ -98,9 +125,12 @@ def render_clip_from_local(
     )
 
     if layout == "splitPotrait":
+        safe_cx, safe_cy, safe_cw, safe_ch = normalize_facecam_crop(
+            cam_x, cam_y, cam_w, cam_h
+        )
         base_layout = (
             f"[0:v]split=2[cam_in][game_in];"
-            f"[cam_in]crop=iw*0.28:ih*0.42:iw*0.02:ih*0.56,scale=1080:800:force_original_aspect_ratio=increase,crop=1080:800[top_cam];"
+            f"[cam_in]crop=iw*{safe_cw}:ih*{safe_ch}:iw*{safe_cx}:ih*{safe_cy},scale=1080:800:force_original_aspect_ratio=increase,crop=1080:800[top_cam];"
             f"[game_in]crop=iw*0.62:ih:iw*0.19:0,scale=1080:1120:force_original_aspect_ratio=increase,crop=1080:1120[bottom_game];"
             f"[top_cam][bottom_game]vstack=inputs=2[composed]"
         )
