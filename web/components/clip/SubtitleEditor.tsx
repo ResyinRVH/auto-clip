@@ -10,6 +10,8 @@ import {
   Move,
   RotateCcw,
   AlignHorizontalJustifyCenter,
+  Type,
+  Sparkles,
 } from "lucide-react";
 import {
   ClipResult,
@@ -49,6 +51,7 @@ export function SubtitleEditor({
     x: clip.posX ?? 50,
     y: clip.posY ?? 50,
   });
+  const [fontScale, setFontScale] = useState<number>(clip.fontScale ?? 100);
   const [currentTime, setCurrentTime] = useState<number>(0);
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [isSaving, setIsSaving] = useState<boolean>(false);
@@ -108,6 +111,25 @@ export function SubtitleEditor({
     );
   };
 
+  const handleAutoFixOverlap = () => {
+    setSegments((prev) => {
+      const sorted = [...prev].sort((a, b) => a.start - b.start);
+      return sorted.map((seg, idx) => {
+        if (idx + 1 < sorted.length && seg.end > sorted[idx + 1].start) {
+          const clampedEnd = Math.max(
+            Number((seg.start + 0.15).toFixed(2)),
+            Number((sorted[idx + 1].start - 0.02).toFixed(2)),
+          );
+          return {
+            ...seg,
+            end: Math.min(clampedEnd, sorted[idx + 1].start),
+          };
+        }
+        return seg;
+      });
+    });
+  };
+
   const handleAddRow = () => {
     const lastSeg = segments[segments.length - 1];
     const nextStart = lastSeg ? Number((lastSeg.end + 0.1).toFixed(2)) : 0;
@@ -127,6 +149,12 @@ export function SubtitleEditor({
       videoElRef.current.currentTime = timeSec;
       setCurrentTime(timeSec);
     }
+  };
+
+  const handleFontScaleInput = (val: string) => {
+    const num = Number(val);
+    if (!Number.isFinite(num)) return;
+    setFontScale(Math.max(50, Math.min(200, Math.round(num))));
   };
 
   const handleSaveAndRerender = async () => {
@@ -169,6 +197,7 @@ export function SubtitleEditor({
           subtitleStyle: style,
           posX: position.x,
           posY: position.y,
+          fontScale,
         }),
       });
 
@@ -183,13 +212,12 @@ export function SubtitleEditor({
         subtitleStyle: style,
         posX: position.x,
         posY: position.y,
+        fontScale,
         version: data.version || Date.now(),
       });
     } catch (err: unknown) {
       setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : "Terjadi kesalahan saat re-render.",
+        err instanceof Error ? err.message : "Terjadi kesalahan saat re-render.",
       );
     } finally {
       setIsSaving(false);
@@ -200,13 +228,15 @@ export function SubtitleEditor({
     ? `/generated_clips/${clip.rawFile}`
     : `/generated_clips/${clip.file}`;
 
+  const scaleFactor = fontScale / 100;
+
   return (
     <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
       <div className="bg-white border border-neutral-300 rounded-3xl w-full max-w-5xl max-h-[92vh] flex flex-col shadow-2xl overflow-hidden">
         <div className="px-6 py-4 border-b border-neutral-200 flex items-center justify-between">
           <div>
             <h3 className="text-lg font-bold text-neutral-900">
-              Edit Subtitle & Position
+              Edit Subtitle, Size & Position
             </h3>
             <p className="text-xs text-neutral-500">
               {clip.title} ({clip.start} - {clip.end})
@@ -269,9 +299,9 @@ export function SubtitleEditor({
                   style={{
                     left: `${position.x}%`,
                     top: `${position.y}%`,
-                    transform: "translate(-50%, -50%)",
+                    transform: `translate(-50%, -50%) scale(${scaleFactor})`,
                   }}
-                  className={`absolute w-[86%] cursor-grab active:cursor-grabbing rounded-lg px-2 py-1 ${
+                  className={`absolute w-[86%] cursor-grab active:cursor-grabbing rounded-lg px-2 py-1 origin-center ${
                     isDragging
                       ? "ring-2 ring-yellow-400 bg-black/25"
                       : "hover:ring-1 hover:ring-white/60"
@@ -352,22 +382,67 @@ export function SubtitleEditor({
               </div>
             </div>
 
+            {style !== "none" && (
+              <div className="p-3 rounded-2xl border border-neutral-200 bg-neutral-50/70 flex flex-wrap items-center justify-between gap-3">
+                <span className="inline-flex items-center gap-1.5 text-xs font-bold text-neutral-700">
+                  <Type className="w-3.5 h-3.5 text-neutral-500" />
+                  Ukuran Font
+                </span>
+                <div className="flex items-center gap-2.5 flex-1 min-w-[200px] max-w-xs">
+                  <input
+                    type="range"
+                    min={50}
+                    max={200}
+                    step={5}
+                    value={fontScale}
+                    onChange={(e) => setFontScale(Number(e.target.value))}
+                    className="w-full accent-neutral-900 cursor-pointer"
+                  />
+                  <div className="flex items-center gap-1">
+                    <input
+                      type="number"
+                      min={50}
+                      max={200}
+                      step={5}
+                      value={fontScale}
+                      onChange={(e) => handleFontScaleInput(e.target.value)}
+                      className="w-14 text-center text-xs font-mono font-semibold bg-white border border-neutral-300 rounded-lg px-1 py-1"
+                    />
+                    <span className="text-xs font-semibold text-neutral-500">
+                      %
+                    </span>
+                  </div>
+                </div>
+              </div>
+            )}
+
             <div className="flex-1 flex flex-col min-h-0">
-              <div className="flex items-center justify-between mb-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                 <label className="text-xs font-bold uppercase tracking-wider text-neutral-500">
                   Timeframe & Teks Dialog ({segments.length} baris)
                 </label>
-                <button
-                  type="button"
-                  onClick={handleAddRow}
-                  className="inline-flex items-center gap-1 text-xs font-semibold px-2.5 py-1.5 rounded-xl bg-neutral-100 hover:bg-neutral-200 text-neutral-800 transition-colors"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  Tambah Baris
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleAutoFixOverlap}
+                    className="inline-flex items-center gap-1 text-xs font-semibold px-2.5 py-1.5 rounded-xl border border-neutral-300 bg-white hover:bg-neutral-100 text-neutral-800 transition-colors"
+                    title="Rapikan waktu selesai agar tidak bertumpuk"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    Auto-Fix Overlap
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleAddRow}
+                    className="inline-flex items-center gap-1 text-xs font-semibold px-2.5 py-1.5 rounded-xl bg-neutral-100 hover:bg-neutral-200 text-neutral-800 transition-colors"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Tambah Baris
+                  </button>
+                </div>
               </div>
 
-              <div className="space-y-2.5 max-h-[360px] overflow-y-auto pr-1">
+              <div className="space-y-2.5 max-h-[320px] overflow-y-auto pr-1">
                 {segments.map((seg, index) => {
                   const isActiveRow =
                     currentTime >= seg.start && currentTime <= seg.end;

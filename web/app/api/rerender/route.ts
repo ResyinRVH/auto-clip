@@ -41,6 +41,7 @@ export async function POST(req: NextRequest) {
       subtitleStyle = "bold-yellow",
       posX = 50,
       posY = 50,
+      fontScale = 100,
     } = body;
 
     if (!rawFile || !outputFile) {
@@ -99,6 +100,12 @@ export async function POST(req: NextRequest) {
     const pixelX = Math.round((clampedX / 100) * 1080);
     const pixelY = Math.round((clampedY / 100) * 1920);
 
+    const clampedFontPercent = Math.max(
+      50,
+      Math.min(200, Number(fontScale) || 100),
+    );
+    const fontScaleRatio = Number((clampedFontPercent / 100).toFixed(2));
+
     const tempId = crypto.randomBytes(6).toString("hex");
     tempJsonPath = path.join(clipsDir, `temp_subs_${tempId}.json`);
     fs.writeFileSync(tempJsonPath, JSON.stringify(sanitizedSegments), "utf-8");
@@ -126,6 +133,8 @@ export async function POST(req: NextRequest) {
       String(pixelX),
       "--pos_y",
       String(pixelY),
+      "--font_scale",
+      String(fontScaleRatio),
       "--subtitles_json",
       tempJsonPath,
     ];
@@ -167,10 +176,7 @@ export async function POST(req: NextRequest) {
       child.on("error", (err) => {
         safeResolve(
           NextResponse.json(
-            {
-              error: "Gagal menjalankan proses re-render.",
-              details: err.message,
-            },
+            { error: "Gagal menjalankan proses re-render.", details: err.message },
             { status: 500 },
           ),
         );

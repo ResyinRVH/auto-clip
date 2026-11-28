@@ -24,6 +24,7 @@ export default function ClipPage() {
     x: 50,
     y: 50,
   });
+  const [fontScale, setFontScale] = useState<number>(100);
   const [maxClips, setMaxClips] = useState(3);
   const [durationSec, setDurationSec] = useState(60);
   const [intervalMinutes, setIntervalMinutes] = useState(2);
@@ -50,6 +51,7 @@ export default function ClipPage() {
           subtitleStyle,
           posX: subtitlePosition.x,
           posY: subtitlePosition.y,
+          fontScale,
           intervalMinutes: mode === "interval" ? intervalMinutes : undefined,
           maxClips: mode === "ai" ? maxClips : maxClips || 0,
           maxDuration: durationSec,
@@ -70,6 +72,7 @@ export default function ClipPage() {
             subtitleStyle,
             posX: subtitlePosition.x,
             posY: subtitlePosition.y,
+            fontScale,
           }),
         );
         setResults(enrichedClips);
@@ -84,7 +87,7 @@ export default function ClipPage() {
   };
 
   return (
-    <div className="max-w-4xl mx-auto py-4 space-y-8">
+    <div className="w-full mx-auto py-4 space-y-8">
       <VideoInputBar
         url={url}
         setUrl={setUrl}
@@ -100,6 +103,8 @@ export default function ClipPage() {
         layout={layout}
         position={subtitlePosition}
         setPosition={setSubtitlePosition}
+        fontScale={fontScale}
+        setFontScale={setFontScale}
       />
       <ConfigurationClip
         mode={mode}
