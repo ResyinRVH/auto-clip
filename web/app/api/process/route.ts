@@ -19,6 +19,7 @@ export async function POST(req: NextRequest) {
       subtitleStyle = "bold-yellow",
       posX,
       posY,
+      fontScale = 100,
       mode = "ai",
       intervalMinutes = 2,
       maxClips,
@@ -50,6 +51,13 @@ export async function POST(req: NextRequest) {
 
     const clipsLimit =
       mode === "interval" ? String(maxClips || 0) : String(maxClips || 3);
+
+    const clampedFontPercent = Math.max(
+      50,
+      Math.min(200, Number(fontScale) || 100),
+    );
+    const fontScaleRatio = Number((clampedFontPercent / 100).toFixed(2));
+
     const args = [
       scriptPath,
       "--url",
@@ -58,6 +66,8 @@ export async function POST(req: NextRequest) {
       layout,
       "--subtitle_style",
       safeSubtitleStyle,
+      "--font_scale",
+      String(fontScaleRatio),
       "--mode",
       mode,
       "--interval",
