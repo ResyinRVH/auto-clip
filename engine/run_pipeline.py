@@ -35,6 +35,10 @@ def main():
     parser.add_argument("--pos_x", type=int, default=None)
     parser.add_argument("--pos_y", type=int, default=None)
     parser.add_argument("--font_scale", type=float, default=1.0)
+    parser.add_argument("--cam_x", type=float, default=None)
+    parser.add_argument("--cam_y", type=float, default=None)
+    parser.add_argument("--cam_w", type=float, default=None)
+    parser.add_argument("--cam_h", type=float, default=None)
     parser.add_argument("--mode", default="ai", choices=["ai", "interval"])
     parser.add_argument("--interval", type=int, default=2)
     parser.add_argument("--clips", type=int, default=0)
@@ -135,6 +139,10 @@ def main():
                 pos_x=args.pos_x,
                 pos_y=args.pos_y,
                 font_scale=args.font_scale,
+                cam_x=args.cam_x,
+                cam_y=args.cam_y,
+                cam_w=args.cam_w,
+                cam_h=args.cam_h,
             )
             results.append(
                 {
