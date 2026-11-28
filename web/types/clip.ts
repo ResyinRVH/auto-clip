@@ -13,6 +13,7 @@ export interface ClipResult {
   posX?: number;
   posY?: number;
   version?: number;
+  fontScale?: number;
 }
 
 export interface SubtitleSegment {
