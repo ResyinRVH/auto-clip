@@ -2,7 +2,10 @@
 
 import { useState } from "react";
 import { VideoInputBar } from "@/components/clip/VideoInputBar";
-import { LayoutClipSelector } from "@/components/clip/LayoutClipSelector";
+import {
+  DEFAULT_FACECAM_CROP,
+  LayoutClipSelector,
+} from "@/components/clip/LayoutClipSelector";
 import { SubtitleStyleSelector } from "@/components/clip/SubtitleStyleSelector";
 import { ConfigurationClip } from "@/components/clip/ConfigurationClip";
 import { ResultGallery } from "@/components/clip/ResultGallery";
@@ -10,6 +13,7 @@ import {
   LayoutOption,
   ClipMode,
   ClipResult,
+  FacecamCrop,
   SubtitlePosition,
   SubtitleStyleOption,
 } from "@/types/clip";
@@ -18,6 +22,8 @@ export default function ClipPage() {
   const [url, setUrl] = useState("");
   const [mode, setMode] = useState<ClipMode>("ai");
   const [layout, setLayout] = useState<LayoutOption>("splitPotrait");
+  const [facecamCrop, setFacecamCrop] =
+    useState<FacecamCrop>(DEFAULT_FACECAM_CROP);
   const [subtitleStyle, setSubtitleStyle] =
     useState<SubtitleStyleOption>("bold-yellow");
   const [subtitlePosition, setSubtitlePosition] = useState<SubtitlePosition>({
@@ -28,7 +34,6 @@ export default function ClipPage() {
   const [maxClips, setMaxClips] = useState(3);
   const [durationSec, setDurationSec] = useState(60);
   const [intervalMinutes, setIntervalMinutes] = useState(2);
-
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
   const [results, setResults] = useState<ClipResult[]>([]);
@@ -52,6 +57,12 @@ export default function ClipPage() {
           posX: subtitlePosition.x,
           posY: subtitlePosition.y,
           fontScale,
+          ...(layout === "splitPotrait" && {
+            camX: facecamCrop.x,
+            camY: facecamCrop.y,
+            camW: facecamCrop.w,
+            camH: facecamCrop.h,
+          }),
           intervalMinutes: mode === "interval" ? intervalMinutes : undefined,
           maxClips: mode === "ai" ? maxClips : maxClips || 0,
           maxDuration: durationSec,
@@ -96,7 +107,13 @@ export default function ClipPage() {
         isLoading={isLoading}
         onGenerate={handleGenerate}
       />
-      <LayoutClipSelector layout={layout} setLayout={setLayout} />
+      <LayoutClipSelector
+        layout={layout}
+        setLayout={setLayout}
+        url={url}
+        facecamCrop={facecamCrop}
+        setFacecamCrop={setFacecamCrop}
+      />
       <SubtitleStyleSelector
         subtitleStyle={subtitleStyle}
         setSubtitleStyle={setSubtitleStyle}

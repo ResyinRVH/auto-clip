@@ -26,3 +26,10 @@ export interface SubtitlePosition {
   x: number;
   y: number;
 }
+
+export interface FacecamCrop {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}

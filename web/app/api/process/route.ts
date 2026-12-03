@@ -20,6 +20,10 @@ export async function POST(req: NextRequest) {
       posX,
       posY,
       fontScale = 100,
+      camX,
+      camY,
+      camW,
+      camH,
       mode = "ai",
       intervalMinutes = 2,
       maxClips,
@@ -83,9 +87,37 @@ export async function POST(req: NextRequest) {
     ];
 
     if (typeof posX === "number" && typeof posY === "number") {
-      const pixelX = Math.round((Math.max(0, Math.min(100, posX)) / 100) * 1080);
-      const pixelY = Math.round((Math.max(0, Math.min(100, posY)) / 100) * 1920);
+      const pixelX = Math.round(
+        (Math.max(0, Math.min(100, posX)) / 100) * 1080,
+      );
+      const pixelY = Math.round(
+        (Math.max(0, Math.min(100, posY)) / 100) * 1920,
+      );
       args.push("--pos_x", String(pixelX), "--pos_y", String(pixelY));
+    }
+
+    if (
+      layout === "splitPotrait" &&
+      typeof camX === "number" &&
+      typeof camY === "number" &&
+      typeof camW === "number" &&
+      typeof camH === "number"
+    ) {
+      const safeW = Math.max(0.08, Math.min(1, camW));
+      const safeH = Math.max(0.08, Math.min(1, camH));
+      const safeX = Math.max(0, Math.min(1 - safeW, camX));
+      const safeY = Math.max(0, Math.min(1 - safeH, camY));
+
+      args.push(
+        "--cam_x",
+        String(Number(safeX.toFixed(4))),
+        "--cam_y",
+        String(Number(safeY.toFixed(4))),
+        "--cam_w",
+        String(Number(safeW.toFixed(4))),
+        "--cam_h",
+        String(Number(safeH.toFixed(4))),
+      );
     }
 
     return new Promise<NextResponse>((resolve) => {
