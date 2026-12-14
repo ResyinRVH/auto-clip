@@ -16,7 +16,7 @@
   --color-brand-soft: #A6C8E2;
   --color-accent: #F4BAA3;
   --color-silver-light: #9E9E9E;
-  --color-brand-light: #E8EEF3;
+  --color-brand-light: #F9F9FB;
   --font-heading: var(--font-sans);
   --color-sidebar-ring: var(--sidebar-ring);
   --color-sidebar-border: var(--sidebar-border);
@@ -84,7 +84,7 @@ body {
   --chart-4: oklch(0.371 0 0);
   --chart-5: oklch(0.269 0 0);
   --radius: 0.625rem;
-  --sidebar: oklch(0.985 0 0);
+  --sidebar: #F9F9FB;
   --sidebar-foreground: oklch(0.145 0 0);
   --sidebar-primary: oklch(0.205 0 0);
   --sidebar-primary-foreground: oklch(0.985 0 0);

@@ -19,11 +19,10 @@ from core.renderer import (
 load_dotenv()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
-
 def main():
     parser = argparse.ArgumentParser(description="AutoClip Pipeline Orchestrator")
     parser.add_argument(
-        "--rerender", action="store_true", help="Mode fast re-render subtitle"
+        "--rerender", action="store_true", help="Mode fast re render subtitle"
     )
     parser.add_argument("--url", default="")
     parser.add_argument("--layout", default="splitPotrait")
