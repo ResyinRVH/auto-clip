@@ -6,6 +6,43 @@ import uuid
 from core.subtitle import generate_ass_subtitles, write_ass_from_segments
 from core.youtube import get_ytdlp_cmd
 
+def _build_ytdlp_download_cmd(
+    clean_url: str,
+    output_path: str,
+    fmt: str,
+    player_client: str | None = None,
+) -> list[str]:
+    cmd = get_ytdlp_cmd() + [
+        "--no-part",
+        "--force-overwrites",
+        "--js-runtimes",
+        "node",
+        "--remote-components",
+        "ejs:github",
+    ]
+    if player_client:
+        cmd += ["--extractor-args", f"youtube:player_client={player_client}"]
+    cmd += [
+        "-f",
+        fmt,
+        "--merge-output-format",
+        "mp4",
+        "-o",
+        output_path,
+        clean_url,
+    ]
+    return cmd
+
+
+def _run_ytdlp_download(
+    clean_url: str,
+    output_path: str,
+    fmt: str,
+    player_client: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    cmd = _build_ytdlp_download_cmd(clean_url, output_path, fmt, player_client)
+    return subprocess.run(cmd, capture_output=True, text=True)
+
 
 def download_full_video(clean_url: str, output_path: str) -> str:
     """Mengunduh video master sekali saja ke storage lokal."""
@@ -13,25 +50,24 @@ def download_full_video(clean_url: str, output_path: str) -> str:
         return output_path
 
     print("Mengunduh video master utuh sekali jalan...")
-    cmd = get_ytdlp_cmd() + [
-        "--no-part",
-        "--force-overwrites",
-        "--extractor-args",
-        "youtube:player_client=android,web",
-        "-f",
-        "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080]/best",
-        "--merge-output-format",
-        "mp4",
-        "-o",
-        output_path,
-        clean_url,
+    attempts: list[tuple[str | None, str]] = [
+        (None, "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b"),
+        ("web_safari", "bv*[height<=1080]+ba/b[height<=1080]/best"),
+        ("tv_embedded", "best[height<=1080]/best"),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode != 0:
-        err_msg = proc.stderr.strip() or proc.stdout.strip()
-        raise RuntimeError(f"Gagal unduh video master: {err_msg}")
-    return output_path
 
+    last_err = ""
+    for client, fmt in attempts:
+        proc = _run_ytdlp_download(clean_url, output_path, fmt, client)
+        if (
+            proc.returncode == 0
+            and os.path.exists(output_path)
+            and os.path.getsize(output_path) > 0
+        ):
+            return output_path
+        last_err = (proc.stderr or proc.stdout or "").strip()
+
+    raise RuntimeError(f"Gagal unduh video master: {last_err}")
 
 def get_fastest_encoder() -> tuple[str, str]:
     """

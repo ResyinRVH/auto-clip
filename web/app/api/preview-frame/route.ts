@@ -65,13 +65,12 @@ export async function POST(req: NextRequest) {
       "Scripts",
       "yt-dlp.exe",
     );
+    
     const cleanUrl = `https://www.youtube.com/watch?v=${videoId}`;
     const rawStreams = await runCommand(ytdlpExe, [
       "--no-warnings",
-      "--extractor-args",
-      "youtube:player_client=android,web",
       "-f",
-      "bestvideo[height<=720][ext=mp4]/best[height<=720]/best",
+      "best[height<=720]/bestvideo[height<=720]+bestaudio/best",
       "-g",
       cleanUrl,
     ]);
