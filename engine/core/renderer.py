@@ -2,9 +2,27 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import uuid
+from typing import Callable
 from core.subtitle import generate_ass_subtitles, write_ass_from_segments
 from core.youtube import get_ytdlp_cmd
+
+ProgressCallback = Callable[[int, str], None]
+
+
+def _parse_time_to_seconds(ts: str) -> float:
+    parts = ts.strip().split(":")
+    if len(parts) != 3:
+        return 0.0
+    try:
+        hours = float(parts[0])
+        minutes = float(parts[1])
+        seconds = float(parts[2])
+        return hours * 3600.0 + minutes * 60.0 + seconds
+    except ValueError:
+        return 0.0
+
 
 def _build_ytdlp_download_cmd(
     clean_url: str,
@@ -15,6 +33,7 @@ def _build_ytdlp_download_cmd(
     cmd = get_ytdlp_cmd() + [
         "--no-part",
         "--force-overwrites",
+        "--newline",
         "--js-runtimes",
         "node",
         "--remote-components",
@@ -39,17 +58,60 @@ def _run_ytdlp_download(
     output_path: str,
     fmt: str,
     player_client: str | None = None,
-) -> subprocess.CompletedProcess[str]:
+    on_progress: ProgressCallback | None = None,
+    range_start: int = 45,
+    range_end: int = 60,
+) -> tuple[int, str]:
     cmd = _build_ytdlp_download_cmd(clean_url, output_path, fmt, player_client)
-    return subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+
+    logs: list[str] = []
+    pct_regex = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
+    last_local_pct = -1.0
+
+    assert proc.stdout is not None
+    for raw_line in proc.stdout:
+        line = raw_line.strip()
+        if not line:
+            continue
+        logs.append(line)
+
+        match = pct_regex.search(line)
+        if match and on_progress:
+            local_pct = max(0.0, min(100.0, float(match.group(1))))
+            if local_pct - last_local_pct >= 0.5 or local_pct >= 100.0:
+                last_local_pct = local_pct
+                mapped = range_start + (local_pct / 100.0) * (range_end - range_start)
+                client_label = f" ({player_client})" if player_client else ""
+                on_progress(
+                    int(round(mapped)),
+                    f"Mengunduh video master{client_label}: {local_pct:.1f}%",
+                )
+
+    rc = proc.wait()
+    return rc, "\n".join(logs[-40:])
 
 
-def download_full_video(clean_url: str, output_path: str) -> str:
+def download_full_video(
+    clean_url: str,
+    output_path: str,
+    on_progress: ProgressCallback | None = None,
+) -> str:
     """Mengunduh video master sekali saja ke storage lokal."""
     if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+        if on_progress:
+            on_progress(60, "Video master sudah tersedia di cache lokal.")
         return output_path
 
-    print("Mengunduh video master utuh sekali jalan...")
+    print("Mengunduh video master utuh sekali jalan...", flush=True)
     attempts: list[tuple[str | None, str]] = [
         (None, "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b"),
         ("web_safari", "bv*[height<=1080]+ba/b[height<=1080]/best"),
@@ -57,17 +119,26 @@ def download_full_video(clean_url: str, output_path: str) -> str:
     ]
 
     last_err = ""
-    for client, fmt in attempts:
-        proc = _run_ytdlp_download(clean_url, output_path, fmt, client)
-        if (
-            proc.returncode == 0
-            and os.path.exists(output_path)
-            and os.path.getsize(output_path) > 0
-        ):
+    for idx, (client, fmt) in enumerate(attempts):
+        if on_progress and idx > 0:
+            on_progress(45, f"Mencoba jalur unduhan alternatif ({client})...")
+        rc, output_tail = _run_ytdlp_download(
+            clean_url,
+            output_path,
+            fmt,
+            client,
+            on_progress=on_progress,
+            range_start=45,
+            range_end=60,
+        )
+        if rc == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+            if on_progress:
+                on_progress(60, "Video master selesai diunduh.")
             return output_path
-        last_err = (proc.stderr or proc.stdout or "").strip()
+        last_err = output_tail.strip()
 
     raise RuntimeError(f"Gagal unduh video master: {last_err}")
+
 
 def get_fastest_encoder() -> tuple[str, str]:
     """
@@ -137,6 +208,7 @@ def render_clip_from_local(
     cam_y: float | None = None,
     cam_w: float | None = None,
     cam_h: float | None = None,
+    on_progress: ProgressCallback | None = None,
 ) -> tuple[str, str, list[dict]]:
     clean_title = re.sub(r"[^a-zA-Z0-9_]", "", title)
     ass_path = os.path.join(output_dir, f"temp_sub_{index}.ass")
@@ -195,10 +267,17 @@ def render_clip_from_local(
     vf = f"{base_layout};[composed]split=2[rawv][sub_in];[sub_in]{sub_filter}"
 
     encoder, preset = get_fastest_encoder()
+    clip_duration = max(
+        0.1,
+        _parse_time_to_seconds(end_time) - _parse_time_to_seconds(start_time),
+    )
 
     ff_cmd = [
         "ffmpeg",
         "-y",
+        "-progress",
+        "pipe:1",
+        "-nostats",
         "-ss",
         start_time,
         "-to",
@@ -235,11 +314,49 @@ def render_clip_from_local(
         final_output,
     ]
 
-    proc = subprocess.run(ff_cmd, capture_output=True, text=True)
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"Gagal render FFmpeg part {index}: {proc.stderr or proc.stdout}"
-        )
+    proc = subprocess.Popen(
+        ff_cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+
+    stderr_lines: list[str] = []
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+
+    def _drain_stderr() -> None:
+        for sline in proc.stderr:
+            stderr_lines.append(sline.rstrip())
+
+    err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    err_thread.start()
+
+    last_ratio = 0.0
+    for raw_line in proc.stdout:
+        line = raw_line.strip()
+        if line.startswith("out_time_ms=") and on_progress:
+            val = line.split("=", 1)[1]
+            if val.isdigit():
+                sec = int(val) / 1_000_000.0
+                ratio = max(0.0, min(1.0, sec / (clip_duration * 2.0)))
+                if ratio - last_ratio >= 0.02 or ratio >= 1.0:
+                    last_ratio = ratio
+                    local_pct = int(round(ratio * 100))
+                    on_progress(local_pct, f"Encoding klip {index} ({local_pct}%)")
+
+    rc = proc.wait()
+    err_thread.join(timeout=2)
+
+    if rc != 0:
+        err_tail = "\n".join(stderr_lines[-30:])
+        raise RuntimeError(f"Gagal render FFmpeg part {index}: {err_tail}")
+
+    if on_progress:
+        on_progress(100, f"Selesai render klip {index}")
 
     if os.path.exists(ass_path):
         os.remove(ass_path)
