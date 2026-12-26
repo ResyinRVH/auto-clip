@@ -10,6 +10,34 @@ const ALLOWED_SUBTITLE_STYLES = [
   "none",
 ] as const;
 
+type PipelineStage =
+  | "parsing_metadata"
+  | "ai_analysis"
+  | "downloading_master"
+  | "rendering_part";
+
+function extractFinalJson(raw: string): Record<string, unknown> | null {
+  const jsonMatches = raw.match(/\{[\s\S]*\}/g);
+  if (jsonMatches && jsonMatches.length > 0) {
+    for (let i = jsonMatches.length - 1; i >= 0; i--) {
+      try {
+        return JSON.parse(jsonMatches[i]);
+      } catch {}
+    }
+  }
+
+  const lines = raw.trim().split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (line.startsWith("{") && line.endsWith("}")) {
+      try {
+        return JSON.parse(line);
+      } catch {}
+    }
+  }
+  return null;
+}
+
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
@@ -120,114 +148,157 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    return new Promise<NextResponse>((resolve) => {
-      let hasResolved = false;
+    const encoder = new TextEncoder();
 
-      const safeResolve = (response: NextResponse) => {
-        if (!hasResolved) {
-          hasResolved = true;
-          resolve(response);
-        }
-      };
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        let closed = false;
+        let lastStage: PipelineStage = "parsing_metadata";
 
-      const child = spawn(pythonExecutable, args, {
-        cwd: path.join(rootDir, "engine"),
-        env: {
-          ...process.env,
-          PYTHONIOENCODING: "utf-8",
-        },
-      });
+        const sendEvent = (payload: Record<string, unknown>) => {
+          if (closed) return;
+          controller.enqueue(encoder.encode(`${JSON.stringify(payload)}\n`));
+        };
 
-      let stdoutData = "";
-      let stderrData = "";
+        const closeStream = () => {
+          if (closed) return;
+          closed = true;
+          controller.close();
+        };
 
-      child.stdout.on("data", (data) => {
-        const text = data.toString();
-        console.log("[PYTHON STDOUT]:", text);
-        stdoutData += text;
-      });
+        const child = spawn(pythonExecutable, args, {
+          cwd: path.join(rootDir, "engine"),
+          env: {
+            ...process.env,
+            PYTHONIOENCODING: "utf-8",
+            PYTHONUNBUFFERED: "1",
+          },
+        });
 
-      child.stderr.on("data", (data) => {
-        const text = data.toString();
-        console.error("[PYTHON STDERR]:", text);
-        stderrData += text;
-      });
+        let stdoutBuffer = "";
+        let nonProgressStdout = "";
+        let stderrData = "";
 
-      child.on("error", (err) => {
-        console.error("[SPAWN ERROR]:", err);
-        safeResolve(
-          NextResponse.json(
-            {
-              error: "Gagal memulai subproses Python",
-              details: err.message,
-            },
-            { status: 500 },
-          ),
-        );
-      });
+        child.stdout.on("data", (data) => {
+          const text = data.toString();
+          console.log("[PYTHON STDOUT]:", text);
 
-      child.on("close", (code) => {
-        console.log(`[PROCESS CLOSED]: Exit code ${code}`);
+          stdoutBuffer += text;
+          const lines = stdoutBuffer.split(/\r?\n/);
+          stdoutBuffer = lines.pop() ?? "";
 
-        if (code !== 0) {
-          console.error("Python Execution Error:", stderrData || stdoutData);
-          safeResolve(
-            NextResponse.json(
-              {
-                error: "Gagal memproses pipeline Python",
-                details: stderrData || stdoutData,
-              },
-              { status: 500 },
-            ),
-          );
-          return;
-        }
-
-        try {
-          let parsed = null;
-          const jsonMatches = stdoutData.match(/\{[\s\S]*\}/g);
-
-          if (jsonMatches && jsonMatches.length > 0) {
-            for (let i = jsonMatches.length - 1; i >= 0; i--) {
+          for (const line of lines) {
+            const markerIdx = line.indexOf("PROGRESS_JSON:");
+            if (markerIdx !== -1) {
+              const jsonPart = line
+                .slice(markerIdx + "PROGRESS_JSON:".length)
+                .trim();
               try {
-                parsed = JSON.parse(jsonMatches[i]);
-                break;
-              } catch {}
-            }
-          }
-
-          if (!parsed) {
-            const lines = stdoutData.trim().split("\n");
-            for (let i = lines.length - 1; i >= 0; i--) {
-              const line = lines[i].trim();
-              if (line.startsWith("{") && line.endsWith("}")) {
-                try {
-                  parsed = JSON.parse(line);
-                  break;
-                } catch {}
+                const progressPayload = JSON.parse(jsonPart);
+                if (
+                  typeof progressPayload.stage === "string" &&
+                  progressPayload.stage !== "ready" &&
+                  progressPayload.stage !== "failed"
+                ) {
+                  lastStage = progressPayload.stage as PipelineStage;
+                }
+                sendEvent({
+                  type: "progress",
+                  ...progressPayload,
+                });
+              } catch {
+                nonProgressStdout += `${line}\n`;
               }
+            } else {
+              nonProgressStdout += `${line}\n`;
             }
           }
+        });
 
-          if (!parsed) {
-            throw new Error("Format JSON respons Python tidak ditemukan");
+        child.stderr.on("data", (data) => {
+          const text = data.toString();
+          console.error("[PYTHON STDERR]:", text);
+          stderrData += text;
+        });
+
+        child.on("error", (err) => {
+          console.error("[SPAWN ERROR]:", err);
+          sendEvent({
+            type: "error",
+            stage: "failed",
+            failedStage: lastStage,
+            error: "Gagal memulai subproses Python",
+            details: err.message,
+          });
+          closeStream();
+        });
+
+        child.on("close", (code) => {
+          if (stdoutBuffer.trim()) {
+            nonProgressStdout += `${stdoutBuffer}\n`;
           }
 
-          safeResolve(NextResponse.json(parsed));
-        } catch (err: unknown) {
-          const message = err instanceof Error ? err.message : "Parsing error";
-          safeResolve(
-            NextResponse.json(
-              {
-                error: "Gagal mem-parsing output JSON dari Python",
-                details: message,
-                raw: stdoutData,
-              },
-              { status: 500 },
-            ),
-          );
-        }
-      });
+          console.log(`[PROCESS CLOSED]: Exit code ${code}`);
+
+          if (code !== 0) {
+            const parsedErr = extractFinalJson(nonProgressStdout);
+            const errDetails =
+              (typeof parsedErr?.error === "string" && parsedErr.error) ||
+              (stderrData || nonProgressStdout || "").trim();
+
+            sendEvent({
+              type: "error",
+              stage: "failed",
+              failedStage: lastStage,
+              error: errDetails || "Gagal memproses pipeline Python",
+            });
+            closeStream();
+            return;
+          }
+
+          const parsed = extractFinalJson(nonProgressStdout);
+          if (!parsed) {
+            sendEvent({
+              type: "error",
+              stage: "failed",
+              failedStage: lastStage,
+              error: "Gagal mem-parsing output JSON dari Python",
+            });
+            closeStream();
+            return;
+          }
+
+          if (parsed.success === false) {
+            sendEvent({
+              type: "error",
+              stage: "failed",
+              failedStage: lastStage,
+              error:
+                (typeof parsed.error === "string" && parsed.error) ||
+                "Gagal memproses video",
+            });
+            closeStream();
+            return;
+          }
+
+          sendEvent({
+            type: "done",
+            stage: "ready",
+            progress: 100,
+            clips: Array.isArray(parsed.clips) ? parsed.clips : [],
+          });
+          closeStream();
+        });
+      },
+    });
+
+    return new NextResponse(stream, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/x-ndjson; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+      },
     });
   } catch (error: unknown) {
     const errMessage =
