@@ -9,10 +9,11 @@ CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 if CURRENT_DIR not in sys.path:
     sys.path.insert(0, CURRENT_DIR)
 
-from core.youtube import get_video_id, get_video_duration, get_raw_transcript_data
-from core.segmenter import generate_interval_segments, extract_highlights
+from core.youtube import get_video_id, get_raw_transcript_data
+from core.segmenter import extract_highlights
 from core.renderer import (
     download_full_video,
+    download_video_segment,
     render_clip_from_local,
     rerender_clip_subtitles,
 )
@@ -24,7 +25,6 @@ PIPELINE_START = time.monotonic()
 STAGE_STARTED_AT: dict[str, float] = {}
 CLIP_RENDER_DURATIONS: list[float] = []
 DOWNLOAD_SAMPLES: list[tuple[float, int]] = []
-
 
 def emit_progress(
     stage: str,
@@ -55,12 +55,38 @@ def emit_progress(
         payload["failedStage"] = failed_stage
     print(f"PROGRESS_JSON:{json.dumps(payload)}", flush=True)
 
+def _parse_ts_to_seconds(ts: str) -> float:
+    text = (ts or "").strip()
+    if not text:
+        raise ValueError("Timestamp kosong.")
+    parts = text.split(":")
+    try:
+        nums = [float(p) for p in parts]
+    except ValueError as exc:
+        raise ValueError(f"Format timestamp tidak valid: {ts}") from exc
+    if any(n < 0 for n in nums):
+        raise ValueError(f"Timestamp tidak boleh negatif: {ts}")
+    if len(nums) == 1:
+        return nums[0]
+    if len(nums) == 2:
+        return nums[0] * 60.0 + nums[1]
+    if len(nums) == 3:
+        return nums[0] * 3600.0 + nums[1] * 60.0 + nums[2]
+    raise ValueError(f"Format timestamp tidak didukung: {ts}")
+
+def _format_seconds_to_hms(sec: float) -> str:
+    safe = max(0.0, float(sec))
+    hrs = int(safe // 3600)
+    mins = int((safe % 3600) // 60)
+    rem = safe % 60.0
+    if abs(rem - round(rem)) < 1e-3:
+        return f"{hrs:02d}:{mins:02d}:{int(round(rem)):02d}"
+    return f"{hrs:02d}:{mins:02d}:{rem:06.3f}"
 
 def _get_avg_clip_sec(layout: str) -> float:
     if CLIP_RENDER_DURATIONS:
         return sum(CLIP_RENDER_DURATIONS) / len(CLIP_RENDER_DURATIONS)
     return 45.0 if layout == "splitPotrait" else 25.0
-
 
 def _estimate_download_eta(
     pct: int,
@@ -90,6 +116,13 @@ def _estimate_download_eta(
     render_eta = max(1, total_parts) * avg_clip_sec
     return download_eta + render_eta
 
+def _cleanup_temp_files(paths: set[str]) -> None:
+    for path in paths:
+        if path and os.path.exists(path):
+            try:
+                os.remove(path)
+            except Exception:
+                pass
 
 def main():
     parser = argparse.ArgumentParser(description="AutoClip Pipeline Orchestrator")
@@ -111,10 +144,11 @@ def main():
     parser.add_argument("--cam_w", type=float, default=None)
     parser.add_argument("--cam_h", type=float, default=None)
     parser.add_argument("--mode", default="ai", choices=["ai", "interval"])
-    parser.add_argument("--interval", type=int, default=2)
-    parser.add_argument("--clips", type=int, default=0)
-    parser.add_argument("--min_dur", type=int, default=30)
-    parser.add_argument("--max_dur", type=int, default=60)
+    parser.add_argument("--start_time", default="", help="Start time (mode interval)")
+    parser.add_argument("--end_time", default="", help="End time (mode interval)")
+    parser.add_argument("--clips", type=int, default=0, help="Number of clips (mode ai)")
+    parser.add_argument("--min_dur", type=int, default=30, help="Min dur per part (mode ai)")
+    parser.add_argument("--max_dur", type=int, default=60, help="Max dur per part (mode ai)")
     parser.add_argument("--outdir", default="")
     parser.add_argument("--raw_file", default="")
     parser.add_argument("--output_file", default="")
@@ -152,7 +186,9 @@ def main():
             print(json.dumps({"success": False, "error": str(exc)}), flush=True)
             sys.exit(1)
 
-    master_video_path = None
+    temp_files: set[str] = set()
+    master_video_path: str | None = None
+    master_download_failed = False
     current_stage = "parsing_metadata"
 
     try:
@@ -174,30 +210,32 @@ def main():
 
         current_stage = "ai_analysis"
         if args.mode == "interval":
-            emit_progress("ai_analysis", 26, "Menghitung durasi video...")
-            interval_sec = args.interval * 60
-            total_duration = get_video_duration(clean_url)
-
-            emit_progress("ai_analysis", 35, "Menyusun segmen interval...")
-            limit_clips = args.clips if args.clips > 0 else None
-
-            clips_to_process = generate_interval_segments(
-                total_duration,
-                interval_seconds=interval_sec,
-                max_clips=limit_clips,
-            )
-            if not clips_to_process:
+            emit_progress("ai_analysis", 30, "Memvalidasi rentang waktu start & end...")
+            if not args.start_time or not args.end_time:
                 raise ValueError(
-                    "Durasi video tidak mencukupi untuk interval yang dipilih."
+                    "Mode interval (cut by time) wajib mengisi --start_time dan --end_time."
                 )
-            initial_total_eta = 30.0 + len(clips_to_process) * _get_avg_clip_sec(
-                args.layout
-            )
+
+            start_sec = _parse_ts_to_seconds(args.start_time)
+            end_sec = _parse_ts_to_seconds(args.end_time)
+            if end_sec <= start_sec:
+                raise ValueError("--end_time harus lebih besar dari --start_time.")
+
+            start_ts = _format_seconds_to_hms(start_sec)
+            end_ts = _format_seconds_to_hms(end_sec)
+            clips_to_process = [
+                {
+                    "title": "cut_by_time",
+                    "start_time": start_ts,
+                    "end_time": end_ts,
+                }
+            ]
+            initial_total_eta = 30.0 + _get_avg_clip_sec(args.layout)
             emit_progress(
                 "ai_analysis",
                 43,
-                f"Segmen interval siap ({len(clips_to_process)} klip).",
-                total_parts=len(clips_to_process),
+                f"Rentang waktu siap ({start_ts} - {end_ts}).",
+                total_parts=1,
                 eta_sec=initial_total_eta,
             )
         else:
@@ -207,11 +245,19 @@ def main():
                     "Transkrip video tidak tersedia. Tidak dapat menggunakan AI highlight."
                 )
 
+            if args.min_dur <= 0 or args.max_dur <= 0 or args.max_dur < args.min_dur:
+                raise ValueError(
+                    "Interval durasi AI tidak valid (--min_dur dan --max_dur)."
+                )
+
             emit_progress("ai_analysis", 36, "Menganalisis highlight klip dengan AI...")
             ai_clips = args.clips if args.clips > 0 else 1
             clips_to_process = extract_highlights(
                 GEMINI_API_KEY, transcript_text, ai_clips, args.min_dur, args.max_dur
             )
+            if not clips_to_process:
+                raise ValueError("AI tidak menghasilkan klip highlight.")
+
             initial_total_eta = 30.0 + len(clips_to_process) * _get_avg_clip_sec(
                 args.layout
             )
@@ -224,34 +270,10 @@ def main():
             )
 
         total_parts = len(clips_to_process)
-        current_stage = "downloading_master"
-        emit_progress(
-            "downloading_master",
-            45,
-            "Mengunduh video master utuh sekali jalan...",
-            total_parts=total_parts,
-            eta_sec=_estimate_download_eta(45, total_parts, args.layout),
-        )
-
-        def on_download_progress(pct: int, msg: str) -> None:
-            eta = _estimate_download_eta(pct, total_parts, args.layout)
-            emit_progress(
-                "downloading_master",
-                pct,
-                msg,
-                total_parts=total_parts,
-                eta_sec=eta,
-            )
-
         master_video_path = os.path.join(args.outdir, f"temp_master_{video_id}.mp4")
-        download_full_video(
-            clean_url,
-            master_video_path,
-            on_progress=on_download_progress,
-        )
+        temp_files.add(master_video_path)
 
         results = []
-        current_stage = "rendering_part"
         span_per_clip = 35.0 / max(1, total_parts)
 
         for idx, clip in enumerate(clips_to_process, 1):
@@ -259,6 +281,70 @@ def main():
             avg_clip_sec = _get_avg_clip_sec(args.layout)
             remaining_clips_before = total_parts - (idx - 1)
             initial_eta = remaining_clips_before * avg_clip_sec
+
+            current_stage = "downloading_master"
+            DOWNLOAD_SAMPLES.clear()
+            emit_progress(
+                "downloading_master",
+                45,
+                f"[{idx}/{total_parts}] Mengunduh segmen klip...",
+                current_part=idx,
+                total_parts=total_parts,
+                eta_sec=_estimate_download_eta(45, total_parts, args.layout),
+            )
+
+            def on_download_progress(
+                pct: int,
+                msg: str,
+                _idx: int = idx,
+            ) -> None:
+                eta = _estimate_download_eta(pct, total_parts, args.layout)
+                emit_progress(
+                    "downloading_master",
+                    pct,
+                    f"[{_idx}/{total_parts}] {msg}",
+                    current_part=_idx,
+                    total_parts=total_parts,
+                    eta_sec=eta,
+                )
+
+            seg_path = os.path.join(args.outdir, f"temp_seg_{video_id}_{idx}.mp4")
+            temp_files.add(seg_path)
+            source_path = seg_path
+            source_offset_sec = 0.0
+
+            if (
+                master_download_failed
+                and master_video_path
+                and os.path.exists(master_video_path)
+            ):
+                source_path = master_video_path
+                source_offset_sec = 0.0
+            else:
+                try:
+                    source_path, source_offset_sec = download_video_segment(
+                        clean_url=clean_url,
+                        output_path=seg_path,
+                        start_time=clip["start_time"],
+                        end_time=clip["end_time"],
+                        pad_sec=8.0,
+                        on_progress=on_download_progress,
+                    )
+                except Exception as seg_exc:
+                    print(
+                        f"Segment download gagal untuk klip {idx}, fallback ke full master: {seg_exc}",
+                        flush=True,
+                    )
+                    master_download_failed = True
+                    download_full_video(
+                        clean_url=clean_url,
+                        output_path=master_video_path,
+                        on_progress=on_download_progress,
+                    )
+                    source_path = master_video_path
+                    source_offset_sec = 0.0
+
+            current_stage = "rendering_part"
 
             def on_clip_progress(
                 local_pct: int,
@@ -291,7 +377,7 @@ def main():
 
             clip_t0 = time.monotonic()
             filename, raw_filename, clip_subtitles = render_clip_from_local(
-                master_video_path=master_video_path,
+                master_video_path=source_path,
                 start_time=clip["start_time"],
                 end_time=clip["end_time"],
                 title=clip["title"],
@@ -308,8 +394,16 @@ def main():
                 cam_w=args.cam_w,
                 cam_h=args.cam_h,
                 on_progress=on_clip_progress,
+                source_offset_sec=source_offset_sec,
             )
             CLIP_RENDER_DURATIONS.append(time.monotonic() - clip_t0)
+
+            if source_path == seg_path and os.path.exists(seg_path):
+                try:
+                    os.remove(seg_path)
+                    temp_files.discard(seg_path)
+                except Exception:
+                    pass
 
             results.append(
                 {
@@ -337,13 +431,12 @@ def main():
         emit_progress(
             "rendering_part",
             98,
-            "Membersihkan file master sementara...",
+            "Membersihkan file sementara...",
             current_part=total_parts,
             total_parts=total_parts,
             eta_sec=1.0,
         )
-        if master_video_path and os.path.exists(master_video_path):
-            os.remove(master_video_path)
+        _cleanup_temp_files(temp_files)
 
         emit_progress(
             "ready",
@@ -355,11 +448,7 @@ def main():
         print(json.dumps({"success": True, "clips": results}), flush=True)
 
     except Exception as exc:
-        if master_video_path and os.path.exists(master_video_path):
-            try:
-                os.remove(master_video_path)
-            except Exception:
-                pass
+        _cleanup_temp_files(temp_files)
 
         emit_progress(
             "failed",
@@ -369,7 +458,6 @@ def main():
         )
         print(json.dumps({"success": False, "error": str(exc)}), flush=True)
         sys.exit(1)
-
 
 if __name__ == "__main__":
     main()
