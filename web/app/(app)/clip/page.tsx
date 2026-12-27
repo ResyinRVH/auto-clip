@@ -68,6 +68,8 @@ export default function ClipPage() {
   const totalBudgetRef = useRef<number | null>(null);
   const hasAnchoredRef = useRef<boolean>(false);
 
+  const [startTime, setStartTime] = useState("00:10:00");
+  const [endTime, setEndTime] = useState("00:11:00");
   useEffect(() => {
     if (!progressState) return;
     progressRef.current = progressState.progress ?? 0;
@@ -219,6 +221,8 @@ export default function ClipPage() {
           url,
           layout,
           mode,
+          startTime,
+          endTime,
           subtitleStyle,
           posX: subtitlePosition.x,
           posY: subtitlePosition.y,
@@ -443,8 +447,10 @@ export default function ClipPage() {
         setMaxClips={setMaxClips}
         durationSec={durationSec}
         setDurationSec={setDurationSec}
-        intervalMinutes={intervalMinutes}
-        setIntervalMinutes={setIntervalMinutes}
+        startTime={startTime}
+        setStartTime={setStartTime}
+        endTime={endTime}
+        setEndTime={setEndTime}
       />
       <LayoutClipSelector
         layout={layout}

@@ -53,7 +53,8 @@ export async function POST(req: NextRequest) {
       camW,
       camH,
       mode = "ai",
-      intervalMinutes = 2,
+      startTime = "",
+      endTime = "",
       maxClips,
       minDuration,
       maxDuration,
@@ -61,6 +62,17 @@ export async function POST(req: NextRequest) {
 
     if (!url) {
       return NextResponse.json({ error: "URL wajib diisi" }, { status: 400 });
+    }
+
+    const safeMode = mode === "interval" ? "interval" : "ai";
+    const trimmedStart = typeof startTime === "string" ? startTime.trim() : "";
+    const trimmedEnd = typeof endTime === "string" ? endTime.trim() : "";
+
+    if (safeMode === "interval" && (!trimmedStart || !trimmedEnd)) {
+      return NextResponse.json(
+        { error: "Start Time dan End Time wajib diisi untuk mode Cut by Time" },
+        { status: 400 },
+      );
     }
 
     const safeSubtitleStyle = ALLOWED_SUBTITLE_STYLES.includes(subtitleStyle)
@@ -81,9 +93,6 @@ export async function POST(req: NextRequest) {
       fs.mkdirSync(outputDir, { recursive: true });
     }
 
-    const clipsLimit =
-      mode === "interval" ? String(maxClips || 0) : String(maxClips || 3);
-
     const clampedFontPercent = Math.max(
       50,
       Math.min(200, Number(fontScale) || 100),
@@ -101,18 +110,24 @@ export async function POST(req: NextRequest) {
       "--font_scale",
       String(fontScaleRatio),
       "--mode",
-      mode,
-      "--interval",
-      String(intervalMinutes),
-      "--clips",
-      clipsLimit,
-      "--min_dur",
-      String(minDuration || 30),
-      "--max_dur",
-      String(maxDuration || 60),
+      safeMode,
       "--outdir",
       outputDir,
     ];
+
+    if (safeMode === "interval") {
+      args.push("--start_time", trimmedStart, "--end_time", trimmedEnd);
+    } else {
+      const clipsLimit = String(maxClips || 3);
+      args.push(
+        "--clips",
+        clipsLimit,
+        "--min_dur",
+        String(minDuration || 30),
+        "--max_dur",
+        String(maxDuration || 60),
+      );
+    }
 
     if (typeof posX === "number" && typeof posY === "number") {
       const pixelX = Math.round(
