@@ -10,11 +10,22 @@ const ALLOWED_SUBTITLE_STYLES = [
   "none",
 ] as const;
 
-type PipelineStage =
-  | "parsing_metadata"
-  | "ai_analysis"
-  | "downloading_master"
-  | "rendering_part";
+const PIPELINE_STAGES = [
+  "parsing_metadata",
+  "preparing_transcript",
+  "ai_analysis",
+  "downloading_master",
+  "rendering_part",
+] as const;
+
+type PipelineStage = (typeof PIPELINE_STAGES)[number];
+
+function isPipelineStage(value: unknown): value is PipelineStage {
+  return (
+    typeof value === "string" &&
+    (PIPELINE_STAGES as readonly string[]).includes(value)
+  );
+}
 
 function extractFinalJson(raw: string): Record<string, unknown> | null {
   const jsonMatches = raw.match(/\{[\s\S]*\}/g);
@@ -190,9 +201,30 @@ export async function POST(req: NextRequest) {
           },
         });
 
+        const onAbort = () => {
+          if (!child.killed) {
+            child.kill();
+          }
+          closeStream();
+        };
+        req.signal.addEventListener("abort", onAbort, { once: true });
+
         let stdoutBuffer = "";
+        let stderrBuffer = "";
         let nonProgressStdout = "";
         let stderrData = "";
+
+        const emitLogLine = (streamName: "stdout" | "stderr", rawLine: string) => {
+          const trimmed = rawLine.trim();
+          if (!trimmed) return;
+          if (trimmed.startsWith("{") && trimmed.endsWith("}")) return;
+          sendEvent({
+            type: "log",
+            stream: streamName,
+            stage: lastStage,
+            line: trimmed,
+          });
+        };
 
         child.stdout.on("data", (data) => {
           const text = data.toString();
@@ -210,12 +242,8 @@ export async function POST(req: NextRequest) {
                 .trim();
               try {
                 const progressPayload = JSON.parse(jsonPart);
-                if (
-                  typeof progressPayload.stage === "string" &&
-                  progressPayload.stage !== "ready" &&
-                  progressPayload.stage !== "failed"
-                ) {
-                  lastStage = progressPayload.stage as PipelineStage;
+                if (isPipelineStage(progressPayload.stage)) {
+                  lastStage = progressPayload.stage;
                 }
                 sendEvent({
                   type: "progress",
@@ -223,9 +251,11 @@ export async function POST(req: NextRequest) {
                 });
               } catch {
                 nonProgressStdout += `${line}\n`;
+                emitLogLine("stdout", line);
               }
             } else {
               nonProgressStdout += `${line}\n`;
+              emitLogLine("stdout", line);
             }
           }
         });
@@ -234,9 +264,17 @@ export async function POST(req: NextRequest) {
           const text = data.toString();
           console.error("[PYTHON STDERR]:", text);
           stderrData += text;
+
+          stderrBuffer += text;
+          const lines = stderrBuffer.split(/\r?\n/);
+          stderrBuffer = lines.pop() ?? "";
+          for (const line of lines) {
+            emitLogLine("stderr", line);
+          }
         });
 
         child.on("error", (err) => {
+          req.signal.removeEventListener("abort", onAbort);
           console.error("[SPAWN ERROR]:", err);
           sendEvent({
             type: "error",
@@ -249,8 +287,13 @@ export async function POST(req: NextRequest) {
         });
 
         child.on("close", (code) => {
+          req.signal.removeEventListener("abort", onAbort);
           if (stdoutBuffer.trim()) {
             nonProgressStdout += `${stdoutBuffer}\n`;
+            emitLogLine("stdout", stdoutBuffer);
+          }
+          if (stderrBuffer.trim()) {
+            emitLogLine("stderr", stderrBuffer);
           }
 
           console.log(`[PROCESS CLOSED]: Exit code ${code}`);

@@ -1,7 +1,9 @@
 import argparse
+import inspect
 import json
 import os
 import sys
+import threading
 import time
 from dotenv import load_dotenv
 
@@ -34,6 +36,7 @@ def emit_progress(
     total_parts: int | None = None,
     failed_stage: str | None = None,
     eta_sec: float | None = None,
+    sub_step: str | None = None,
 ) -> None:
     now = time.monotonic()
     if stage not in STAGE_STARTED_AT:
@@ -44,8 +47,11 @@ def emit_progress(
         "progress": max(0, min(100, int(progress))),
         "message": message,
         "elapsedSec": round(max(0.0, now - PIPELINE_START), 2),
+        "stageElapsedSec": round(max(0.0, now - STAGE_STARTED_AT[stage]), 2),
     }
-    if eta_sec is not None and eta_sec >= 0:
+    if sub_step:
+        payload["subStep"] = sub_step
+    if eta_sec is not None and 0 <= eta_sec <= 86400:
         payload["etaSec"] = round(eta_sec, 1)
     if current_part is not None:
         payload["currentPart"] = current_part
@@ -54,6 +60,7 @@ def emit_progress(
     if failed_stage is not None:
         payload["failedStage"] = failed_stage
     print(f"PROGRESS_JSON:{json.dumps(payload)}", flush=True)
+
 
 def _parse_ts_to_seconds(ts: str) -> float:
     text = (ts or "").strip()
@@ -74,6 +81,7 @@ def _parse_ts_to_seconds(ts: str) -> float:
         return nums[0] * 3600.0 + nums[1] * 60.0 + nums[2]
     raise ValueError(f"Format timestamp tidak didukung: {ts}")
 
+
 def _format_seconds_to_hms(sec: float) -> str:
     safe = max(0.0, float(sec))
     hrs = int(safe // 3600)
@@ -83,10 +91,12 @@ def _format_seconds_to_hms(sec: float) -> str:
         return f"{hrs:02d}:{mins:02d}:{int(round(rem)):02d}"
     return f"{hrs:02d}:{mins:02d}:{rem:06.3f}"
 
+
 def _get_avg_clip_sec(layout: str) -> float:
     if CLIP_RENDER_DURATIONS:
         return sum(CLIP_RENDER_DURATIONS) / len(CLIP_RENDER_DURATIONS)
     return 45.0 if layout == "splitPotrait" else 25.0
+
 
 def _estimate_download_eta(
     pct: int,
@@ -116,6 +126,7 @@ def _estimate_download_eta(
     render_eta = max(1, total_parts) * avg_clip_sec
     return download_eta + render_eta
 
+
 def _cleanup_temp_files(paths: set[str]) -> None:
     for path in paths:
         if path and os.path.exists(path):
@@ -123,6 +134,82 @@ def _cleanup_temp_files(paths: set[str]) -> None:
                 os.remove(path)
             except Exception:
                 pass
+
+
+def _run_with_heartbeat(
+    fn,
+    stage: str,
+    base_pct: int,
+    max_pct: int,
+    base_msg: str,
+    sub_step: str,
+    interval_sec: float = 4.0,
+):
+    done = threading.Event()
+    result_box: list[object] = []
+    error_box: list[BaseException] = []
+    t0 = time.monotonic()
+
+    def _worker() -> None:
+        try:
+            result_box.append(fn())
+        except BaseException as exc:
+            error_box.append(exc)
+        finally:
+            done.set()
+
+    def _beat() -> None:
+        ticks = 0
+        while not done.wait(interval_sec):
+            ticks += 1
+            soft_pct = min(max_pct, base_pct + ticks)
+            sec = int(time.monotonic() - t0)
+            emit_progress(
+                stage=stage,
+                progress=soft_pct,
+                message=f"{base_msg} ({sec}s berjalan...)",
+                sub_step=sub_step,
+            )
+
+    worker_thread = threading.Thread(target=_worker, daemon=True)
+    heartbeat_thread = threading.Thread(target=_beat, daemon=True)
+    worker_thread.start()
+    heartbeat_thread.start()
+    worker_thread.join()
+    heartbeat_thread.join(timeout=0.5)
+
+    if error_box:
+        raise error_box[0]
+    return result_box[0]
+
+
+def _extract_highlights_with_optional_progress(
+    api_key: str | None,
+    transcript_text: str,
+    num_clips: int,
+    min_dur: int,
+    max_dur: int,
+    on_chunk_progress,
+):
+    try:
+        sig = inspect.signature(extract_highlights)
+        accepts_callback = "on_progress" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_callback = False
+
+    if accepts_callback:
+        return extract_highlights(
+            api_key,
+            transcript_text,
+            num_clips,
+            min_dur,
+            max_dur,
+            on_progress=on_chunk_progress,
+        )
+    return extract_highlights(api_key, transcript_text, num_clips, min_dur, max_dur)
+
 
 def main():
     parser = argparse.ArgumentParser(description="AutoClip Pipeline Orchestrator")
@@ -197,20 +284,40 @@ def main():
 
         os.makedirs(args.outdir, exist_ok=True)
         current_stage = "parsing_metadata"
-        emit_progress("parsing_metadata", 3, "Menyiapkan URL & metadata video...")
+        emit_progress(
+            "parsing_metadata",
+            3,
+            "Menyiapkan URL & metadata video...",
+            sub_step="init_url",
+        )
 
         video_id = get_video_id(args.url)
         if not video_id:
             raise ValueError(f"URL YouTube tidak valid: {args.url}")
 
-        emit_progress("parsing_metadata", 10, "Membaca metadata & transkrip video...")
+        emit_progress(
+            "parsing_metadata",
+            10,
+            "Membaca metadata & transkrip video...",
+            sub_step="fetch_transcript",
+        )
         clean_url = f"https://www.youtube.com/watch?v={video_id}"
         raw_transcript, transcript_text = get_raw_transcript_data(video_id)
-        emit_progress("parsing_metadata", 20, "Transkrip & metadata siap diproses.")
+        emit_progress(
+            "parsing_metadata",
+            20,
+            "Transkrip & metadata siap diproses.",
+            sub_step="transcript_ready",
+        )
 
-        current_stage = "ai_analysis"
+        current_stage = "preparing_transcript"
         if args.mode == "interval":
-            emit_progress("ai_analysis", 30, "Memvalidasi rentang waktu start & end...")
+            emit_progress(
+                "preparing_transcript",
+                26,
+                "Memvalidasi rentang waktu start & end...",
+                sub_step="validate_interval",
+            )
             if not args.start_time or not args.end_time:
                 raise ValueError(
                     "Mode interval (cut by time) wajib mengisi --start_time dan --end_time."
@@ -230,16 +337,30 @@ def main():
                     "end_time": end_ts,
                 }
             ]
+            emit_progress(
+                "preparing_transcript",
+                32,
+                f"Rentang waktu siap ({start_ts} - {end_ts}).",
+                sub_step="interval_ready",
+            )
+
+            current_stage = "ai_analysis"
             initial_total_eta = 30.0 + _get_avg_clip_sec(args.layout)
             emit_progress(
                 "ai_analysis",
                 43,
-                f"Rentang waktu siap ({start_ts} - {end_ts}).",
+                "Melewati analisis AI (mode cut by time).",
                 total_parts=1,
                 eta_sec=initial_total_eta,
+                sub_step="skip_ai",
             )
         else:
-            emit_progress("ai_analysis", 28, "Menyiapkan analisis highlight AI...")
+            emit_progress(
+                "preparing_transcript",
+                24,
+                "Memeriksa ketersediaan transkrip...",
+                sub_step="check_transcript",
+            )
             if not transcript_text:
                 raise ValueError(
                     "Transkrip video tidak tersedia. Tidak dapat menggunakan AI highlight."
@@ -250,10 +371,56 @@ def main():
                     "Interval durasi AI tidak valid (--min_dur dan --max_dur)."
                 )
 
-            emit_progress("ai_analysis", 36, "Menganalisis highlight klip dengan AI...")
             ai_clips = args.clips if args.clips > 0 else 1
-            clips_to_process = extract_highlights(
-                GEMINI_API_KEY, transcript_text, ai_clips, args.min_dur, args.max_dur
+            approx_chunks = max(1, (len(transcript_text) + 11999) // 12000)
+            emit_progress(
+                "preparing_transcript",
+                31,
+                f"Transkrip siap ({len(transcript_text)} chars, ~{approx_chunks} blok). Menyiapkan {ai_clips} klip...",
+                sub_step="chunk_plan",
+            )
+
+            current_stage = "ai_analysis"
+            print(
+                f"[SEGMENTER] video_id={video_id} chars={len(transcript_text)} clips={ai_clips} dur={args.min_dur}-{args.max_dur}s",
+                flush=True,
+            )
+            emit_progress(
+                "ai_analysis",
+                34,
+                "Mengirim transkrip ke AI highlight...",
+                sub_step="request_ai",
+            )
+
+            def on_chunk_progress(done_chunks: int, total_chunks: int, detail: str = "") -> None:
+                safe_total = max(1, total_chunks)
+                frac = min(1.0, max(0.0, done_chunks / safe_total))
+                pct = 34 + int(round(frac * 8))
+                suffix = f" — {detail}" if detail else ""
+                emit_progress(
+                    stage="ai_analysis",
+                    progress=min(42, pct),
+                    message=f"Menganalisis highlight AI (chunk {done_chunks}/{safe_total}){suffix}",
+                    current_part=done_chunks,
+                    total_parts=safe_total,
+                    sub_step="scoring_chunks",
+                )
+
+            clips_to_process = _run_with_heartbeat(
+                lambda: _extract_highlights_with_optional_progress(
+                    GEMINI_API_KEY,
+                    transcript_text,
+                    ai_clips,
+                    args.min_dur,
+                    args.max_dur,
+                    on_chunk_progress,
+                ),
+                stage="ai_analysis",
+                base_pct=34,
+                max_pct=42,
+                base_msg="Menganalisis highlight klip dengan AI",
+                sub_step="heartbeat",
+                interval_sec=4.0,
             )
             if not clips_to_process:
                 raise ValueError("AI tidak menghasilkan klip highlight.")
@@ -267,6 +434,7 @@ def main():
                 f"Highlight AI selesai ({len(clips_to_process)} klip).",
                 total_parts=len(clips_to_process),
                 eta_sec=initial_total_eta,
+                sub_step="ai_done",
             )
 
         total_parts = len(clips_to_process)
@@ -291,6 +459,7 @@ def main():
                 current_part=idx,
                 total_parts=total_parts,
                 eta_sec=_estimate_download_eta(45, total_parts, args.layout),
+                sub_step="segment_download",
             )
 
             def on_download_progress(
@@ -306,6 +475,7 @@ def main():
                     current_part=_idx,
                     total_parts=total_parts,
                     eta_sec=eta,
+                    sub_step="segment_download",
                 )
 
             seg_path = os.path.join(args.outdir, f"temp_seg_{video_id}_{idx}.mp4")
@@ -364,6 +534,7 @@ def main():
                     current_part=_idx,
                     total_parts=total_parts,
                     eta_sec=eta,
+                    sub_step="encoding_clip",
                 )
 
             emit_progress(
@@ -373,6 +544,7 @@ def main():
                 current_part=idx,
                 total_parts=total_parts,
                 eta_sec=initial_eta,
+                sub_step="prepare_clip",
             )
 
             clip_t0 = time.monotonic()
@@ -426,6 +598,7 @@ def main():
                 current_part=idx,
                 total_parts=total_parts,
                 eta_sec=rem_clips * updated_avg,
+                sub_step="clip_done",
             )
 
         emit_progress(
@@ -435,6 +608,7 @@ def main():
             current_part=total_parts,
             total_parts=total_parts,
             eta_sec=1.0,
+            sub_step="cleanup",
         )
         _cleanup_temp_files(temp_files)
 
@@ -444,6 +618,7 @@ def main():
             "Selesai! Semua klip siap diunduh.",
             total_parts=total_parts,
             eta_sec=0.0,
+            sub_step="done",
         )
         print(json.dumps({"success": True, "clips": results}), flush=True)
 
@@ -455,6 +630,7 @@ def main():
             0,
             str(exc),
             failed_stage=current_stage,
+            sub_step="error",
         )
         print(json.dumps({"success": False, "error": str(exc)}), flush=True)
         sys.exit(1)

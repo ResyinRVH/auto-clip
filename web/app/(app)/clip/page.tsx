@@ -24,14 +24,33 @@ import {
 } from "@/types/clip";
 
 type ActiveStage = Exclude<PipelineStage, "failed">;
+type RunningStage = Exclude<PipelineStage, "ready" | "failed">;
 
 const STAGE_CAPS: Record<ActiveStage, number> = {
   parsing_metadata: 22,
+  preparing_transcript: 32,
   ai_analysis: 44,
   downloading_master: 59,
   rendering_part: 96,
   ready: 100,
 };
+
+const VALID_STAGES: PipelineStage[] = [
+  "parsing_metadata",
+  "preparing_transcript",
+  "ai_analysis",
+  "downloading_master",
+  "rendering_part",
+  "ready",
+  "failed",
+];
+
+function isPipelineStage(value: unknown): value is PipelineStage {
+  return (
+    typeof value === "string" &&
+    (VALID_STAGES as readonly string[]).includes(value)
+  );
+}
 
 export default function ClipPage() {
   const [url, setUrl] = useState("");
@@ -54,9 +73,11 @@ export default function ClipPage() {
   const [results, setResults] = useState<ClipResult[]>([]);
   const [progressState, setProgressState] =
     useState<ProgressTrackerState | null>(null);
+  const [logs, setLogs] = useState<string[]>([]);
 
   const targetProgressRef = useRef<number>(1);
   const lastStepTimeRef = useRef<number>(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [etaSeconds, setEtaSeconds] = useState<number | null>(null);
@@ -70,11 +91,18 @@ export default function ClipPage() {
 
   const [startTime, setStartTime] = useState("00:10:00");
   const [endTime, setEndTime] = useState("00:11:00");
+
   useEffect(() => {
     if (!progressState) return;
     progressRef.current = progressState.progress ?? 0;
     stageRef.current = progressState.stage;
   }, [progressState]);
+
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     if (!isLoading || startTimeRef.current === null) return;
@@ -88,7 +116,11 @@ export default function ClipPage() {
       const stage = stageRef.current;
       if (stage === "ready" || stage === "failed") return;
 
-      if (stage === "parsing_metadata" || totalBudgetRef.current === null) {
+      if (
+        stage === "parsing_metadata" ||
+        stage === "preparing_transcript" ||
+        totalBudgetRef.current === null
+      ) {
         setEtaSeconds(null);
         return;
       }
@@ -121,7 +153,7 @@ export default function ClipPage() {
 
           const current =
             typeof prev.progress === "number" ? Math.floor(prev.progress) : 1;
-          const cap = STAGE_CAPS[prev.stage];
+          const cap = STAGE_CAPS[prev.stage] ?? 96;
           const target = Math.min(cap, Math.floor(targetProgressRef.current));
 
           if (current >= target) return prev;
@@ -136,6 +168,12 @@ export default function ClipPage() {
     rafId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(rafId);
   }, [isLoading]);
+
+  const appendLog = (line: string) => {
+    const clean = line.trim();
+    if (!clean) return;
+    setLogs((prev) => [...prev.slice(-24), clean]);
+  };
 
   const freezeElapsed = () => {
     const finalElapsed =
@@ -153,7 +191,7 @@ export default function ClipPage() {
     backendEtaSec: number,
     elapsedForCalc: number,
   ) => {
-    const safeEta = Math.max(1, backendEtaSec);
+    const safeEta = Math.max(1, Math.min(86400, backendEtaSec));
     const observedTotal = elapsedForCalc + safeEta;
 
     if (!hasAnchoredRef.current) {
@@ -187,9 +225,14 @@ export default function ClipPage() {
   const handleGenerate = async () => {
     if (!url) return;
 
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     setIsLoading(true);
     setErrorMsg("");
     setResults([]);
+    setLogs([]);
 
     const nowPerf = performance.now();
     startTimeRef.current = nowPerf;
@@ -210,13 +253,13 @@ export default function ClipPage() {
       message: "Menyiapkan pipeline pemrosesan...",
     });
 
-    let lastStage: Exclude<PipelineStage, "ready" | "failed"> =
-      "parsing_metadata";
+    let lastStage: RunningStage = "parsing_metadata";
 
     try {
       const res = await fetch("/api/process", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           url,
           layout,
@@ -286,10 +329,27 @@ export default function ClipPage() {
           const trimmed = line.trim();
           if (!trimmed) continue;
 
-          const event = JSON.parse(trimmed);
+          let event: Record<string, unknown>;
+          try {
+            event = JSON.parse(trimmed) as Record<string, unknown>;
+          } catch {
+            appendLog(trimmed);
+            continue;
+          }
+
+          if (event.type === "log") {
+            if (typeof event.line === "string") {
+              appendLog(event.line);
+            }
+            continue;
+          }
 
           if (event.type === "progress") {
-            const stage = event.stage as PipelineStage;
+            const rawStage = event.stage;
+            const stage: PipelineStage = isPipelineStage(rawStage)
+              ? rawStage
+              : lastStage;
+
             if (stage !== "ready" && stage !== "failed") {
               lastStage = stage;
             }
@@ -321,11 +381,16 @@ export default function ClipPage() {
             if (stage === "ready") {
               totalBudgetRef.current = elapsedForCalc;
               setEtaSeconds(0);
-            } else if (stage === "parsing_metadata") {
+            } else if (
+              stage === "parsing_metadata" ||
+              stage === "preparing_transcript"
+            ) {
               setEtaSeconds(null);
             } else if (
               typeof event.etaSec === "number" &&
-              Number.isFinite(event.etaSec)
+              Number.isFinite(event.etaSec) &&
+              event.etaSec >= 0 &&
+              event.etaSec <= 86400
             ) {
               applyBackendEtaToTotalBudget(stage, event.etaSec, elapsedForCalc);
             } else if (stage !== "failed" && incoming > 0) {
@@ -352,20 +417,29 @@ export default function ClipPage() {
               const cap =
                 stage === "ready" || stage === "failed"
                   ? 100
-                  : STAGE_CAPS[stage];
+                  : (STAGE_CAPS[stage] ?? 96);
 
               return {
                 stage,
                 progress: stage === "ready" ? 100 : Math.min(cap, current),
-                currentPart: event.currentPart,
-                totalParts: event.totalParts,
-                message: event.message,
+                currentPart:
+                  typeof event.currentPart === "number"
+                    ? event.currentPart
+                    : prev?.currentPart,
+                totalParts:
+                  typeof event.totalParts === "number"
+                    ? event.totalParts
+                    : prev?.totalParts,
+                message:
+                  typeof event.message === "string"
+                    ? event.message
+                    : prev?.message,
               };
             });
           } else if (event.type === "done") {
             receivedTerminal = true;
             const clips: ClipResult[] = Array.isArray(event.clips)
-              ? event.clips
+              ? (event.clips as ClipResult[])
               : [];
             setResults(
               clips.map((clip) => ({
@@ -386,11 +460,15 @@ export default function ClipPage() {
             });
           } else if (event.type === "error") {
             receivedTerminal = true;
-            const failedStage =
-              (event.failedStage as
-                | Exclude<PipelineStage, "ready" | "failed">
-                | undefined) ?? lastStage;
-            const message = event.error || "Gagal memproses video";
+            const failedStage: RunningStage = isPipelineStage(event.failedStage) &&
+              event.failedStage !== "ready" &&
+              event.failedStage !== "failed"
+              ? event.failedStage
+              : lastStage;
+            const message =
+              typeof event.error === "string" && event.error
+                ? event.error
+                : "Gagal memproses video";
             freezeElapsed();
             setErrorMsg(message);
             setProgressState((prev) => ({
@@ -407,6 +485,9 @@ export default function ClipPage() {
         throw new Error("Koneksi stream terputus sebelum proses selesai");
       }
     } catch (err: unknown) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
+      }
       const message =
         err instanceof Error ? err.message : "Terjadi kesalahan tidak terduga";
       freezeElapsed();
@@ -418,6 +499,9 @@ export default function ClipPage() {
         error: message,
       }));
     } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
       setIsLoading(false);
     }
   };
@@ -433,13 +517,25 @@ export default function ClipPage() {
         onGenerate={handleGenerate}
       />
       {progressState && (
-        <ProgressTracker
-          state={progressState}
-          elapsedSeconds={elapsedSeconds}
-          estimatedRemainingSeconds={etaSeconds}
-          onRetry={handleGenerate}
-          isRetrying={isLoading}
-        />
+        <div className="space-y-2">
+          <ProgressTracker
+            state={progressState}
+            elapsedSeconds={elapsedSeconds}
+            estimatedRemainingSeconds={etaSeconds}
+            onRetry={handleGenerate}
+            isRetrying={isLoading}
+          />
+          {logs.length > 0 && (
+            <details className="rounded-xl border border-neutral-200 bg-neutral-950 text-neutral-200 text-xs p-3">
+              <summary className="cursor-pointer select-none text-neutral-300">
+                Pipeline Logs ({logs.length})
+              </summary>
+              <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap font-mono leading-relaxed">
+                {logs.join("\n")}
+              </pre>
+            </details>
+          )}
+        </div>
       )}
       <ConfigurationClip
         mode={mode}

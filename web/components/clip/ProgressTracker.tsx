@@ -9,6 +9,7 @@ import {
 
 export type PipelineStage =
   | "parsing_metadata"
+  | "preparing_transcript"
   | "ai_analysis"
   | "downloading_master"
   | "rendering_part"
@@ -35,6 +36,7 @@ interface ProgressTrackerProps {
 
 const STAGE_LABELS: Record<PipelineStage, string> = {
   parsing_metadata: "Parsing Metadata",
+  preparing_transcript: "Preparing Transcript",
   ai_analysis: "AI Analysis",
   downloading_master: "Downloading Master",
   rendering_part: "Rendering Part",
@@ -44,8 +46,13 @@ const STAGE_LABELS: Record<PipelineStage, string> = {
 
 function formatDuration(totalSec: number): string {
   const sec = Math.max(0, Math.round(totalSec));
-  const mins = Math.floor(sec / 60);
+  const hrs = Math.floor(sec / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
   const rem = sec % 60;
+
+  if (hrs > 0) {
+    return `${hrs}j ${String(mins).padStart(2, "0")}m ${String(rem).padStart(2, "0")}d`;
+  }
   if (mins === 0) return `${rem}d`;
   return `${mins}m ${String(rem).padStart(2, "0")}d`;
 }
@@ -86,7 +93,8 @@ export function ProgressTracker({
   const hasValidEta =
     typeof estimatedRemainingSeconds === "number" &&
     Number.isFinite(estimatedRemainingSeconds) &&
-    estimatedRemainingSeconds >= 0;
+    estimatedRemainingSeconds > 0 &&
+    estimatedRemainingSeconds <= 86400;
 
   const timingText = isReady
     ? `Total ${formatDuration(elapsedSeconds)}`
@@ -106,6 +114,12 @@ export function ProgressTracker({
           <ProgressValue className="text-sm font-normal tabular-nums text-neutral-500" />
         </div>
       </Progress>
+
+      {!isFailed && state.message && (
+        <p className="text-xs text-neutral-500 truncate" title={state.message}>
+          {state.message}
+        </p>
+      )}
 
       {showTiming && (
         <div className="flex items-center justify-between gap-3 text-xs tabular-nums text-neutral-500">
